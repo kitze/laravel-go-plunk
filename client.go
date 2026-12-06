@@ -33,14 +33,22 @@ type Client struct {
 
 // NewClient creates a Plunk Next HTTP Client from cfg.
 func NewClient(cfg Config) *Client {
-	hc := cfg.HTTPClient
-	if hc == nil {
+	var hc *http.Client
+	if cfg.HTTPClient == nil {
 		hc = &http.Client{
 			Timeout: cfg.EffectiveTimeout(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		copied := *cfg.HTTPClient
+		if copied.CheckRedirect == nil {
+			copied.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
+		hc = &copied
 	}
 	return &Client{
 		cfg:        cfg,
@@ -55,7 +63,8 @@ func (c *Client) Config() Config { return c.cfg }
 func (c *Client) Transport() *Transport { return NewTransport(c) }
 
 // Send implements mailkit.Mailer, translating msg to Plunk Next's POST /v1/send API.
-// Explicitly fails on CC, BCC, or Attachments rather than silently dropping them.
+// Explicitly fails on CC, BCC, Attachments, or multiple Reply-To addresses rather than silently dropping them.
+// Note: Plunk /v1/send has no email tags field, so msg.Tags is ignored.
 func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendResult, error) {
 	if len(msg.CC) > 0 || len(msg.BCC) > 0 {
 		return mailkit.SendResult{}, fmt.Errorf("%w: Plunk /v1/send does not support cc or bcc recipients", ErrUnsupportedFeature)
@@ -63,8 +72,20 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 	if len(msg.Attachments) > 0 {
 		return mailkit.SendResult{}, fmt.Errorf("%w: Plunk /v1/send does not support binary email attachments", ErrUnsupportedFeature)
 	}
+	if len(msg.ReplyTo) > 1 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: Plunk /v1/send supports at most one reply-to address", ErrUnsupportedFeature)
+	}
 	if len(msg.To) == 0 {
 		return mailkit.SendResult{}, fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)
+	}
+
+	validateMsg := msg
+	if validateMsg.From.IsZero() {
+		// Plunk allows omitting from (uses project default sender); validate all other fields via mailkit.
+		validateMsg.From = mailkit.Addr("noreply@localhost")
+	}
+	if err := mailkit.ValidateMessage(validateMsg); err != nil {
+		return mailkit.SendResult{}, err
 	}
 
 	to := make([]string, len(msg.To))
@@ -82,11 +103,12 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 		return mailkit.SendResult{}, fmt.Errorf("%w: email must have an HTML or plain-text body for Plunk", ErrInvalidRequest)
 	}
 
+	headers := sanitizeCustomHeaders(msg.Headers)
 	req := SendRequest{
 		To:             to,
 		Subject:        msg.Subject,
 		Body:           body,
-		Headers:        maps.Clone(msg.Headers),
+		Headers:        headers,
 		IdempotencyKey: strings.TrimSpace(msg.IdempotencyKey),
 	}
 	if !msg.From.IsZero() {
@@ -106,6 +128,24 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 		Provider: "plunk",
 		SentAt:   time.Now().UTC(),
 	}, nil
+}
+
+func sanitizeCustomHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := maps.Clone(in)
+	for name := range out {
+		switch strings.ToLower(name) {
+		case "bcc", "cc", "content-transfer-encoding", "content-type", "date",
+			"from", "message-id", "mime-version", "reply-to", "sender", "subject", "to":
+			delete(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SendEmail sends a transactional email via Plunk Next POST /v1/send.
@@ -172,17 +212,24 @@ func (c *Client) updateSubscription(ctx context.Context, path, email string) err
 	if err != nil {
 		return err
 	}
-	var env envelope[json.RawMessage]
+	if status == http.StatusNoContent && len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var env rawEnvelope
 	if json.Unmarshal(body, &env) == nil {
-		if env.Success && status >= 200 && status < 300 {
-			return nil
-		}
 		if env.Error != nil {
 			return toAPIError(status, env.Error)
 		}
-	}
-	if status >= 200 && status < 300 {
-		return nil
+		if env.Success != nil {
+			if *env.Success && status >= 200 && status < 300 {
+				return nil
+			}
+			return &APIError{
+				HTTPStatus: status,
+				Code:       "API_FAILURE",
+				Message:    truncateBody(body),
+			}
+		}
 	}
 	return &APIError{
 		HTTPStatus: status,
@@ -206,16 +253,12 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, idempot
 		return 0, nil, fmt.Errorf("%w: marshal payload: %v", ErrInvalidRequest, err)
 	}
 
-	reqCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
-		defer cancel()
-	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
+	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+path, bytes.NewReader(raw))
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrHTTP, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
@@ -226,13 +269,17 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, idempot
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrHTTP, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxResponseBody = 4 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: read response: %v", ErrHTTP, err)
+		return 0, nil, fmt.Errorf("%w: read response: %w", ErrHTTP, err)
+	}
+	if len(respBody) > maxResponseBody {
+		return 0, nil, fmt.Errorf("%w: response body exceeds %d bytes", ErrHTTP, maxResponseBody)
 	}
 	return resp.StatusCode, respBody, nil
 }
@@ -301,15 +348,51 @@ func parseEnvelopedResponse[T any](status int, body []byte) (T, error) {
 	}
 }
 
+type rawEnvelope struct {
+	Success *bool           `json:"success"`
+	Data    json.RawMessage `json:"data"`
+	Error   *errorBody      `json:"error"`
+}
+
 func parseFlexibleResponse[T any](status int, body []byte) (T, error) {
 	var zero T
-	var env envelope[T]
-	if json.Unmarshal(body, &env) == nil {
-		if env.Success && status >= 200 && status < 300 && env.Data != nil {
-			return *env.Data, nil
-		}
+	var env rawEnvelope
+	if err := json.Unmarshal(body, &env); err == nil {
 		if env.Error != nil {
 			return zero, toAPIError(status, env.Error)
+		}
+		if env.Success != nil && !*env.Success {
+			return zero, &APIError{
+				HTTPStatus: status,
+				Code:       "API_FAILURE",
+				Message:    truncateBody(body),
+			}
+		}
+		trimmedData := bytes.TrimSpace(env.Data)
+		if len(trimmedData) > 0 {
+			if status < 200 || status >= 300 {
+				return zero, &APIError{
+					HTTPStatus: status,
+					Code:       "API_FAILURE",
+					Message:    truncateBody(body),
+				}
+			}
+			if bytes.Equal(trimmedData, []byte("null")) {
+				return zero, &APIError{
+					HTTPStatus: status,
+					Code:       "MISSING_DATA",
+					Message:    "Plunk reported success without a data payload",
+				}
+			}
+			var decoded T
+			if err := json.Unmarshal(trimmedData, &decoded); err != nil {
+				return zero, &APIError{
+					HTTPStatus: status,
+					Code:       "UNEXPECTED_RESPONSE",
+					Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised data payload: %s", status, truncateBody(body)),
+				}
+			}
+			return decoded, nil
 		}
 	}
 	if status >= 200 && status < 300 {
@@ -361,6 +444,9 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 	}
 	if len(email.Attachments) > 0 {
 		return fmt.Errorf("%w: Plunk /v1/send does not support binary email attachments", ErrUnsupportedFeature)
+	}
+	if len(email.ReplyTo) > 1 {
+		return fmt.Errorf("%w: Plunk /v1/send supports at most one reply-to address", ErrUnsupportedFeature)
 	}
 	if len(email.To) == 0 {
 		return fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)

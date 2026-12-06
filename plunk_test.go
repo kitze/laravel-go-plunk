@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -265,5 +267,134 @@ func TestLaravelTransportAndClientEndpoints(t *testing.T) {
 	}
 	if err := client.Unsubscribe(ctx, "pro@example.com"); err != nil {
 		t.Fatalf("Unsubscribe failed: %v", err)
+	}
+}
+
+func TestHardeningFlexibleErrorsValidationRedirectsTimeoutAndErrorWrap(t *testing.T) {
+	t.Parallel()
+
+	var respBody string
+	var redirectHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			redirectHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("Idempotency-Key") == "trigger-redirect" {
+			w.Header().Set("Location", "/redirected")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		if r.Header.Get("Idempotency-Key") == "stall" {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	t.Cleanup(srv.Close)
+
+	// Custom HTTPClient with nil CheckRedirect and 0 Timeout must still refuse redirects and enforce cfg.Timeout.
+	callerHC := &http.Client{}
+	cfg := plunk.DefaultConfig("sk_test_123")
+	cfg.APIURL = srv.URL
+	cfg.AllowInsecureAPIURL = true
+	cfg.Timeout = time.Second
+	cfg.HTTPClient = callerHC
+	client := plunk.NewClient(cfg)
+	if callerHC.CheckRedirect != nil {
+		t.Fatal("NewClient must not mutate caller-supplied http.Client")
+	}
+
+	// 1. Custom HTTPClient does not follow 307 redirect.
+	if _, err := client.SendEmail(context.Background(), plunk.SendRequest{
+		To:             []string{"a@example.com"},
+		Subject:        "Redir",
+		Body:           "<p>Hi</p>",
+		IdempotencyKey: "trigger-redirect",
+	}); !errors.Is(err, plunk.ErrAPI) {
+		t.Fatalf("expected ErrAPI on 307 redirect, got %v", err)
+	}
+	if redirectHits.Load() != 0 {
+		t.Fatalf("expected 0 redirect hops, got %d", redirectHits.Load())
+	}
+
+	// 2. HTTP 200 {"success":false}, malformed data, and non-JSON HTML must fail explicitly.
+	for _, body := range []string{
+		`{"success":false}`,
+		`{"success":true,"data":null}`,
+		`{"success":true,"data":{"contact":123}}`,
+		`<html>OK</html>`,
+	} {
+		respBody = body
+		if _, err := client.TrackEvent(context.Background(), plunk.TrackEventRequest{Event: "ev", Email: "a@example.com"}); !errors.Is(err, plunk.ErrAPI) {
+			t.Fatalf("TrackEvent(%s) err=%v, want ErrAPI", body, err)
+		}
+	}
+	for _, body := range []string{
+		`{"success":false}`,
+		`<html>OK</html>`,
+	} {
+		respBody = body
+		if err := client.Unsubscribe(context.Background(), "a@example.com"); !errors.Is(err, plunk.ErrAPI) {
+			t.Fatalf("Unsubscribe(%s) err=%v, want ErrAPI", body, err)
+		}
+	}
+
+	// 3. Client.Send validates Subject/Headers via mailkit and rejects multiple ReplyTo in both adapters.
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("from@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "Bad\r\nBcc: evil@attacker.example",
+		HTML:    "<p>Hi</p>",
+	}); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("Client.Send CRLF subject err=%v, want mailkit.ErrInvalidMessage", err)
+	}
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("from@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		ReplyTo: []mailkit.Address{mailkit.Addr("a@example.com"), mailkit.Addr("b@example.com")},
+		Subject: "Multi Reply",
+		HTML:    "<p>Hi</p>",
+	}); !errors.Is(err, plunk.ErrUnsupportedFeature) {
+		t.Fatalf("Client.Send multi ReplyTo err=%v, want ErrUnsupportedFeature", err)
+	}
+	if err := client.Transport().Send(context.Background(), &mail.Email{
+		From:    mail.Addr("from@example.com"),
+		To:      []mail.Address{mail.Addr("to@example.com")},
+		ReplyTo: []mail.Address{mail.Addr("a@example.com"), mail.Addr("b@example.com")},
+		Subject: "Multi Reply",
+		HTML:    "<p>Hi</p>",
+	}); !errors.Is(err, plunk.ErrUnsupportedFeature) {
+		t.Fatalf("Transport.Send multi ReplyTo err=%v, want ErrUnsupportedFeature", err)
+	}
+
+	// 4. Context cancellation identity preserved via %w wrapping, and cfg.Timeout caps longer parent deadline.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	_, err := client.SendEmail(canceledCtx, plunk.SendRequest{To: []string{"a@example.com"}, Subject: "X", Body: "Y"})
+	if !errors.Is(err, plunk.ErrHTTP) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected both ErrHTTP and context.Canceled, got %v", err)
+	}
+
+	longCtx, cancelLong := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLong()
+	start := time.Now()
+	_, err = client.SendEmail(longCtx, plunk.SendRequest{
+		To:             []string{"a@example.com"},
+		Subject:        "Stall",
+		Body:           "Y",
+		IdempotencyKey: "stall",
+	})
+	if !errors.Is(err, plunk.ErrHTTP) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded bounded by cfg.Timeout, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("request exceeded cfg.Timeout=1s bound: took %s", elapsed)
 	}
 }
