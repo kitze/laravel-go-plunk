@@ -1,0 +1,415 @@
+package plunk
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"maps"
+	"net/http"
+	"strings"
+	"time"
+
+	"go.laravel.com/mail"
+
+	"github.com/kitze/laravel-go-mail-kit"
+)
+
+// TextToHTML wraps plain text in an HTML-escaped <pre> block for Plunk Next,
+// which requires an HTML body.
+func TextToHTML(text string) string {
+	return `<pre style="font-family:inherit;white-space:pre-wrap">` + html.EscapeString(text) + `</pre>`
+}
+
+// Client is an HTTP client for Plunk Next (POST /v1/send, /v1/track, /v1/contacts*).
+// It implements mailkit.Mailer directly and provides Transport() for go.laravel.com/mail.Transport.
+type Client struct {
+	cfg        Config
+	httpClient *http.Client
+}
+
+// NewClient creates a Plunk Next HTTP Client from cfg.
+func NewClient(cfg Config) *Client {
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{
+			Timeout: cfg.EffectiveTimeout(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	return &Client{
+		cfg:        cfg,
+		httpClient: hc,
+	}
+}
+
+// Config returns a copy of the client's Config.
+func (c *Client) Config() Config { return c.cfg }
+
+// Transport returns a go.laravel.com/mail.Transport backed by c.
+func (c *Client) Transport() *Transport { return NewTransport(c) }
+
+// Send implements mailkit.Mailer, translating msg to Plunk Next's POST /v1/send API.
+// Explicitly fails on CC, BCC, or Attachments rather than silently dropping them.
+func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendResult, error) {
+	if len(msg.CC) > 0 || len(msg.BCC) > 0 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: Plunk /v1/send does not support cc or bcc recipients", ErrUnsupportedFeature)
+	}
+	if len(msg.Attachments) > 0 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: Plunk /v1/send does not support binary email attachments", ErrUnsupportedFeature)
+	}
+	if len(msg.To) == 0 {
+		return mailkit.SendResult{}, fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)
+	}
+
+	to := make([]string, len(msg.To))
+	for i, a := range msg.To {
+		to[i] = strings.TrimSpace(a.Email)
+	}
+
+	body := ""
+	switch {
+	case strings.TrimSpace(msg.HTML) != "":
+		body = msg.HTML
+	case strings.TrimSpace(msg.Text) != "":
+		body = TextToHTML(msg.Text)
+	default:
+		return mailkit.SendResult{}, fmt.Errorf("%w: email must have an HTML or plain-text body for Plunk", ErrInvalidRequest)
+	}
+
+	req := SendRequest{
+		To:             to,
+		Subject:        msg.Subject,
+		Body:           body,
+		Headers:        maps.Clone(msg.Headers),
+		IdempotencyKey: strings.TrimSpace(msg.IdempotencyKey),
+	}
+	if !msg.From.IsZero() {
+		sender := SenderFromAddress(msg.From)
+		req.From = &sender
+	}
+	if len(msg.ReplyTo) > 0 {
+		req.Reply = strings.TrimSpace(msg.ReplyTo[0].Email)
+	}
+
+	res, err := c.SendEmail(ctx, req)
+	if err != nil {
+		return mailkit.SendResult{}, err
+	}
+	return mailkit.SendResult{
+		ID:       res.FirstMessageID(),
+		Provider: "plunk",
+		SentAt:   time.Now().UTC(),
+	}, nil
+}
+
+// SendEmail sends a transactional email via Plunk Next POST /v1/send.
+func (c *Client) SendEmail(ctx context.Context, req SendRequest) (SendResult, error) {
+	if len(req.To) == 0 {
+		return SendResult{}, fmt.Errorf("%w: at least one non-empty recipient email is required", ErrInvalidRequest)
+	}
+	for _, addr := range req.To {
+		if strings.TrimSpace(addr) == "" {
+			return SendResult{}, fmt.Errorf("%w: recipient email must not be empty", ErrInvalidRequest)
+		}
+	}
+	if strings.TrimSpace(req.Body) == "" {
+		return SendResult{}, fmt.Errorf("%w: email body must not be empty", ErrInvalidRequest)
+	}
+
+	status, body, err := c.postJSON(ctx, "/v1/send", req, req.IdempotencyKey)
+	if err != nil {
+		return SendResult{}, err
+	}
+	return parseEnvelopedResponse[SendResult](status, body)
+}
+
+// TrackEvent tracks a Plunk contact event via POST /v1/track.
+func (c *Client) TrackEvent(ctx context.Context, req TrackEventRequest) (TrackEventResult, error) {
+	if strings.TrimSpace(req.Event) == "" || strings.TrimSpace(req.Email) == "" {
+		return TrackEventResult{}, fmt.Errorf("%w: both event name and email are required", ErrInvalidRequest)
+	}
+	status, body, err := c.postJSON(ctx, "/v1/track", req, "")
+	if err != nil {
+		return TrackEventResult{}, err
+	}
+	return parseFlexibleResponse[TrackEventResult](status, body)
+}
+
+// UpsertContact creates or updates a contact via POST /v1/contacts.
+func (c *Client) UpsertContact(ctx context.Context, req ContactRequest) (Contact, error) {
+	if strings.TrimSpace(req.Email) == "" {
+		return Contact{}, fmt.Errorf("%w: contact email must not be empty", ErrInvalidRequest)
+	}
+	status, body, err := c.postJSON(ctx, "/v1/contacts", req, "")
+	if err != nil {
+		return Contact{}, err
+	}
+	return parseFlexibleResponse[Contact](status, body)
+}
+
+// Subscribe subscribes an email address via POST /v1/contacts/subscribe.
+func (c *Client) Subscribe(ctx context.Context, email string) error {
+	return c.updateSubscription(ctx, "/v1/contacts/subscribe", email)
+}
+
+// Unsubscribe unsubscribes an email address via POST /v1/contacts/unsubscribe.
+func (c *Client) Unsubscribe(ctx context.Context, email string) error {
+	return c.updateSubscription(ctx, "/v1/contacts/unsubscribe", email)
+}
+
+func (c *Client) updateSubscription(ctx context.Context, path, email string) error {
+	trimmed := strings.TrimSpace(email)
+	if trimmed == "" {
+		return fmt.Errorf("%w: email must not be empty", ErrInvalidRequest)
+	}
+	status, body, err := c.postJSON(ctx, path, map[string]string{"email": trimmed}, "")
+	if err != nil {
+		return err
+	}
+	var env envelope[json.RawMessage]
+	if json.Unmarshal(body, &env) == nil {
+		if env.Success && status >= 200 && status < 300 {
+			return nil
+		}
+		if env.Error != nil {
+			return toAPIError(status, env.Error)
+		}
+	}
+	if status >= 200 && status < 300 {
+		return nil
+	}
+	return &APIError{
+		HTTPStatus: status,
+		Code:       "UNEXPECTED_RESPONSE",
+		Message:    truncateBody(body),
+	}
+}
+
+func (c *Client) postJSON(ctx context.Context, path string, payload any, idempotencyKey string) (int, []byte, error) {
+	key, err := c.cfg.ValidateSecretKey()
+	if err != nil {
+		return 0, nil, err
+	}
+	baseURL, err := c.cfg.ValidateAPIURL()
+	if err != nil {
+		return 0, nil, err
+	}
+
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: marshal payload: %v", ErrInvalidRequest, err)
+	}
+
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, baseURL+path, bytes.NewReader(raw))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %v", ErrHTTP, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if idem := strings.TrimSpace(idempotencyKey); idem != "" {
+		req.Header.Set("Idempotency-Key", idem)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: %v", ErrHTTP, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: read response: %v", ErrHTTP, err)
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+type errorBody struct {
+	Code       string       `json:"code"`
+	Message    string       `json:"message"`
+	StatusCode int          `json:"statusCode"`
+	RequestID  string       `json:"requestId"`
+	Suggestion string       `json:"suggestion"`
+	Errors     []FieldError `json:"errors"`
+}
+
+type envelope[T any] struct {
+	Success bool       `json:"success"`
+	Data    *T         `json:"data"`
+	Error   *errorBody `json:"error"`
+}
+
+func toAPIError(httpStatus int, eb *errorBody) *APIError {
+	st := eb.StatusCode
+	if st == 0 {
+		st = httpStatus
+	}
+	code := eb.Code
+	if code == "" {
+		code = "API_FAILURE"
+	}
+	return &APIError{
+		HTTPStatus:  st,
+		Code:        code,
+		Message:     eb.Message,
+		RequestID:   eb.RequestID,
+		Suggestion:  eb.Suggestion,
+		FieldErrors: eb.Errors,
+	}
+}
+
+func parseEnvelopedResponse[T any](status int, body []byte) (T, error) {
+	var zero T
+	var env envelope[T]
+	if err := json.Unmarshal(body, &env); err != nil {
+		return zero, &APIError{
+			HTTPStatus: status,
+			Code:       "UNEXPECTED_RESPONSE",
+			Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised body: %s", status, truncateBody(body)),
+		}
+	}
+	if env.Success && status >= 200 && status < 300 {
+		if env.Data == nil {
+			return zero, &APIError{
+				HTTPStatus: status,
+				Code:       "MISSING_DATA",
+				Message:    "Plunk reported success=true without a data payload",
+			}
+		}
+		return *env.Data, nil
+	}
+	if env.Error != nil {
+		return zero, toAPIError(status, env.Error)
+	}
+	return zero, &APIError{
+		HTTPStatus: status,
+		Code:       "API_FAILURE",
+		Message:    truncateBody(body),
+	}
+}
+
+func parseFlexibleResponse[T any](status int, body []byte) (T, error) {
+	var zero T
+	var env envelope[T]
+	if json.Unmarshal(body, &env) == nil {
+		if env.Success && status >= 200 && status < 300 && env.Data != nil {
+			return *env.Data, nil
+		}
+		if env.Error != nil {
+			return zero, toAPIError(status, env.Error)
+		}
+	}
+	if status >= 200 && status < 300 {
+		var flat T
+		if err := json.Unmarshal(body, &flat); err == nil {
+			return flat, nil
+		}
+	}
+	return zero, &APIError{
+		HTTPStatus: status,
+		Code:       "UNEXPECTED_RESPONSE",
+		Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised body: %s", status, truncateBody(body)),
+	}
+}
+
+func truncateBody(body []byte) string {
+	const limit = 240
+	s := strings.TrimSpace(string(body))
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit]) + "…"
+}
+
+// Transport implements go.laravel.com/mail.Transport backed by *Client.
+type Transport struct {
+	client *Client
+}
+
+// NewTransport constructs a go.laravel.com/mail.Transport backed by client.
+func NewTransport(client *Client) *Transport {
+	return &Transport{client: client}
+}
+
+// Client returns the underlying *Client.
+func (t *Transport) Client() *Client { return t.client }
+
+// Send delivers a rendered *mail.Email through Plunk Next POST /v1/send.
+func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
+	if t == nil || t.client == nil {
+		return errors.New("plunk: Transport has nil Client")
+	}
+	if email == nil {
+		return fmt.Errorf("%w: nil email", ErrInvalidRequest)
+	}
+	if len(email.CC) > 0 || len(email.BCC) > 0 {
+		return fmt.Errorf("%w: Plunk /v1/send does not support cc or bcc recipients", ErrUnsupportedFeature)
+	}
+	if len(email.Attachments) > 0 {
+		return fmt.Errorf("%w: Plunk /v1/send does not support binary email attachments", ErrUnsupportedFeature)
+	}
+	if len(email.To) == 0 {
+		return fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)
+	}
+
+	to := make([]string, len(email.To))
+	for i, a := range email.To {
+		to[i] = strings.TrimSpace(a.Email)
+	}
+
+	body := ""
+	switch {
+	case strings.TrimSpace(email.HTML) != "":
+		body = email.HTML
+	case strings.TrimSpace(email.Text) != "":
+		body = TextToHTML(email.Text)
+	default:
+		return fmt.Errorf("%w: email must have an HTML or plain-text body for Plunk", ErrInvalidRequest)
+	}
+
+	var subscribed *bool
+	opt, ok, err := email.Option[SubscribedOption]()
+	if err != nil {
+		return err
+	}
+	if ok {
+		v := opt.Subscribed
+		subscribed = &v
+	}
+
+	sender := SenderFromLaravelAddress(email.From)
+	req := SendRequest{
+		To:             to,
+		Subject:        email.Subject,
+		Body:           body,
+		From:           &sender,
+		Headers:        maps.Clone(email.Headers),
+		Subscribed:     subscribed,
+		IdempotencyKey: strings.TrimSpace(email.ID),
+	}
+	if len(email.ReplyTo) > 0 {
+		req.Reply = strings.TrimSpace(email.ReplyTo[0].Email)
+	}
+
+	_, err = t.client.SendEmail(ctx, req)
+	return err
+}
+
+var (
+	_ mailkit.Mailer = (*Client)(nil)
+	_ mail.Transport = (*Transport)(nil)
+)
