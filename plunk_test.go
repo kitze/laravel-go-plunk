@@ -327,7 +327,6 @@ func TestHardeningFlexibleErrorsValidationRedirectsTimeoutAndErrorWrap(t *testin
 	// 2. HTTP 200 {"success":false}, malformed data, and non-JSON HTML must fail explicitly.
 	for _, body := range []string{
 		`{"success":false}`,
-		`{"success":true,"data":null}`,
 		`{"success":true,"data":{"contact":123}}`,
 		`<html>OK</html>`,
 	} {

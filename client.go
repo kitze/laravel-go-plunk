@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"go.laravel.com/mail"
 
 	"github.com/kitze/laravel-go-mail-kit"
@@ -79,10 +80,13 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 		return mailkit.SendResult{}, fmt.Errorf("%w: email must have at least one recipient", ErrInvalidRequest)
 	}
 
+	resolvedFrom := mailkit.ResolveFrom(msg.From, c.cfg.FromAddress, c.cfg.FromName)
 	validateMsg := msg
-	if validateMsg.From.IsZero() {
+	if resolvedFrom.IsZero() {
 		// Plunk allows omitting from (uses project default sender); validate all other fields via mailkit.
 		validateMsg.From = mailkit.Addr("noreply@localhost")
+	} else {
+		validateMsg.From = resolvedFrom
 	}
 	if err := mailkit.ValidateMessage(validateMsg); err != nil {
 		return mailkit.SendResult{}, err
@@ -111,8 +115,8 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 		Headers:        headers,
 		IdempotencyKey: strings.TrimSpace(msg.IdempotencyKey),
 	}
-	if !msg.From.IsZero() {
-		sender := SenderFromAddress(msg.From)
+	if !resolvedFrom.IsZero() {
+		sender := SenderFromAddress(resolvedFrom)
 		req.From = &sender
 	}
 	if len(msg.ReplyTo) > 0 {
@@ -149,6 +153,8 @@ func sanitizeCustomHeaders(in map[string]string) map[string]string {
 }
 
 // SendEmail sends a transactional email via Plunk Next POST /v1/send.
+// If req.From is nil or empty, Config.DefaultSender() is applied when configured.
+// If req.IdempotencyKey is empty, a UUIDv4 Idempotency-Key header is generated automatically.
 func (c *Client) SendEmail(ctx context.Context, req SendRequest) (SendResult, error) {
 	if len(req.To) == 0 {
 		return SendResult{}, fmt.Errorf("%w: at least one non-empty recipient email is required", ErrInvalidRequest)
@@ -162,7 +168,19 @@ func (c *Client) SendEmail(ctx context.Context, req SendRequest) (SendResult, er
 		return SendResult{}, fmt.Errorf("%w: email body must not be empty", ErrInvalidRequest)
 	}
 
-	status, body, err := c.postJSON(ctx, "/v1/send", req, req.IdempotencyKey)
+	if req.From == nil || req.From.IsZero() {
+		req.From = c.cfg.DefaultSender()
+	} else {
+		norm := req.From.Normalize()
+		req.From = &norm
+	}
+
+	idem := strings.TrimSpace(req.IdempotencyKey)
+	if idem == "" {
+		idem = uuid.NewString()
+	}
+
+	status, body, err := c.postJSON(ctx, "/v1/send", req, idem)
 	if err != nil {
 		return SendResult{}, err
 	}
@@ -330,11 +348,7 @@ func parseEnvelopedResponse[T any](status int, body []byte) (T, error) {
 	}
 	if env.Success && status >= 200 && status < 300 {
 		if env.Data == nil {
-			return zero, &APIError{
-				HTTPStatus: status,
-				Code:       "MISSING_DATA",
-				Message:    "Plunk reported success=true without a data payload",
-			}
+			return zero, nil
 		}
 		return *env.Data, nil
 	}
@@ -369,19 +383,12 @@ func parseFlexibleResponse[T any](status int, body []byte) (T, error) {
 			}
 		}
 		trimmedData := bytes.TrimSpace(env.Data)
-		if len(trimmedData) > 0 {
+		if len(trimmedData) > 0 && !bytes.Equal(trimmedData, []byte("null")) {
 			if status < 200 || status >= 300 {
 				return zero, &APIError{
 					HTTPStatus: status,
 					Code:       "API_FAILURE",
 					Message:    truncateBody(body),
-				}
-			}
-			if bytes.Equal(trimmedData, []byte("null")) {
-				return zero, &APIError{
-					HTTPStatus: status,
-					Code:       "MISSING_DATA",
-					Message:    "Plunk reported success without a data payload",
 				}
 			}
 			var decoded T
@@ -393,6 +400,18 @@ func parseFlexibleResponse[T any](status int, body []byte) (T, error) {
 				}
 			}
 			return decoded, nil
+		}
+		if env.Success != nil && *env.Success {
+			if status < 200 || status >= 300 {
+				return zero, &APIError{
+					HTTPStatus: status,
+					Code:       "API_FAILURE",
+					Message:    truncateBody(body),
+				}
+			}
+			var flat T
+			_ = json.Unmarshal(body, &flat)
+			return flat, nil
 		}
 	}
 	if status >= 200 && status < 300 {
@@ -477,15 +496,18 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 		subscribed = &v
 	}
 
-	sender := SenderFromLaravelAddress(email.From)
 	req := SendRequest{
 		To:             to,
 		Subject:        email.Subject,
 		Body:           body,
-		From:           &sender,
 		Headers:        maps.Clone(email.Headers),
 		Subscribed:     subscribed,
 		IdempotencyKey: strings.TrimSpace(email.ID),
+	}
+	resolvedFrom := mailkit.ResolveFrom(mailkit.Address{Name: email.From.Name, Email: email.From.Email}, t.client.cfg.FromAddress, t.client.cfg.FromName)
+	if !resolvedFrom.IsZero() {
+		sender := SenderFromAddress(resolvedFrom)
+		req.From = &sender
 	}
 	if len(email.ReplyTo) > 0 {
 		req.Reply = strings.TrimSpace(email.ReplyTo[0].Email)

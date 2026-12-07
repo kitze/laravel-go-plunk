@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	mailkit "github.com/kitze/laravel-go-mail-kit"
 	"go.laravel.com/config"
 )
 
@@ -37,6 +38,13 @@ type Config struct {
 	Timeout time.Duration
 	// MailerName is the mailer name registered with Laravel (default "plunk").
 	MailerName string
+	// FromAddress is the default sender address (bare email or RFC 5322
+	// "Display Name <email@domain>"). Loaded from PLUNK_FROM_ADDRESS,
+	// PLUNK_FROM, PLUNK_FROM_EMAIL, EMAIL_FROM, or MAIL_FROM_ADDRESS.
+	FromAddress string
+	// FromName is the default sender display name (PLUNK_FROM_NAME or
+	// MAIL_FROM_NAME), applied when FromAddress does not already embed a name.
+	FromName string
 	// HTTPClient optionally overrides the HTTP client used for requests.
 	HTTPClient *http.Client
 }
@@ -62,7 +70,33 @@ func ConfigFromEnv(env *config.Env) Config {
 	cfg.AllowInsecureAPIURL = env.Bool("PLUNK_ALLOW_INSECURE_API_URL", false)
 	cfg.Timeout = time.Duration(env.Int("PLUNK_TIMEOUT_SECS", int(DefaultTimeout/time.Second))) * time.Second
 	cfg.MailerName = env.String("PLUNK_MAILER_NAME", DefaultMailerName)
+	cfg.FromAddress = firstEnvString(env, "PLUNK_FROM_ADDRESS", "PLUNK_FROM", "PLUNK_FROM_EMAIL", "EMAIL_FROM", "MAIL_FROM_ADDRESS")
+	cfg.FromName = firstEnvString(env, "PLUNK_FROM_NAME", "MAIL_FROM_NAME")
 	return cfg
+}
+
+func firstEnvString(env *config.Env, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(env.String(k, "")); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// DefaultFrom resolves FromAddress and FromName via mailkit.NormalizeFrom.
+func (c Config) DefaultFrom() mailkit.Address {
+	return mailkit.NormalizeFrom(c.FromAddress, c.FromName)
+}
+
+// DefaultSender resolves FromAddress and FromName into a *Sender, or nil if unset.
+func (c Config) DefaultSender() *Sender {
+	addr := c.DefaultFrom()
+	if addr.IsZero() {
+		return nil
+	}
+	s := Sender{Email: addr.Email, Name: addr.Name}
+	return &s
 }
 
 // String returns a safe debug summary with SecretKey and URL credentials redacted.
@@ -71,8 +105,8 @@ func (c Config) String() string {
 	if strings.TrimSpace(c.SecretKey) != "" {
 		key = "[REDACTED]"
 	}
-	return fmt.Sprintf("Config{SecretKey:%q, APIURL:%q, AllowInsecureAPIURL:%t, Timeout:%s, MailerName:%q}",
-		key, sanitizeURLForDebug(c.APIURL), c.AllowInsecureAPIURL, c.Timeout, c.MailerName)
+	return fmt.Sprintf("Config{SecretKey:%q, APIURL:%q, AllowInsecureAPIURL:%t, Timeout:%s, MailerName:%q, FromAddress:%q, FromName:%q}",
+		key, sanitizeURLForDebug(c.APIURL), c.AllowInsecureAPIURL, c.Timeout, c.MailerName, c.FromAddress, c.FromName)
 }
 
 // GoString implements fmt.GoStringer with SecretKey redacted.
@@ -90,6 +124,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("allow_insecure_api_url", c.AllowInsecureAPIURL),
 		slog.Duration("timeout", c.Timeout),
 		slog.String("mailer_name", c.MailerName),
+		slog.String("from_address", c.FromAddress),
+		slog.String("from_name", c.FromName),
 	)
 }
 

@@ -64,18 +64,28 @@ type Sender struct {
 	Name  string `json:"name,omitempty"`
 }
 
+// IsZero reports whether the sender has no email set.
+func (s Sender) IsZero() bool {
+	return strings.TrimSpace(s.Email) == ""
+}
+
+// Normalize separates embedded RFC 5322 `"Display Name <email@domain>"` values
+// and trims display names so Plunk Next never receives invalid from strings.
+func (s Sender) Normalize() Sender {
+	return NormalizeSender(s.Email, s.Name)
+}
+
 // MarshalJSON encodes Sender as a bare JSON string when Name is empty, or an
 // object `{"email":"...","name":"..."}` when Name is set.
 func (s Sender) MarshalJSON() ([]byte, error) {
-	email := strings.TrimSpace(s.Email)
-	name := strings.TrimSpace(s.Name)
-	if name == "" {
-		return json.Marshal(email)
+	norm := s.Normalize()
+	if norm.Name == "" {
+		return json.Marshal(norm.Email)
 	}
 	return json.Marshal(struct {
 		Email string `json:"email"`
 		Name  string `json:"name"`
-	}{Email: email, Name: name})
+	}{Email: norm.Email, Name: norm.Name})
 }
 
 // UnmarshalJSON accepts either a bare email string or `{"email":"...","name":"..."}`.
@@ -92,31 +102,30 @@ func (s *Sender) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &obj); err != nil {
 		return err
 	}
-	s.Email = strings.TrimSpace(obj.Email)
-	s.Name = strings.TrimSpace(obj.Name)
+	*s = NormalizeSender(obj.Email, obj.Name)
 	return nil
+}
+
+// NormalizeSender normalizes an address (bare email or `"Display Name <email>"`)
+// and fallback display name into a Plunk Sender.
+func NormalizeSender(address, name string) Sender {
+	addr := mailkit.NormalizeFrom(address, name)
+	return Sender{Email: addr.Email, Name: addr.Name}
 }
 
 // ParseSender parses a plain email or RFC 5322 display-name address into Sender.
 func ParseSender(raw string) Sender {
-	addr := mailkit.ParseAddress(raw)
-	return Sender{Email: addr.Email, Name: addr.Name}
+	return NormalizeSender(raw, "")
 }
 
-// SenderFromAddress builds a Sender from a mailkit.Address.
+// SenderFromAddress builds a normalized Sender from a mailkit.Address.
 func SenderFromAddress(addr mailkit.Address) Sender {
-	return Sender{
-		Email: strings.TrimSpace(addr.Email),
-		Name:  strings.TrimSpace(addr.Name),
-	}
+	return NormalizeSender(addr.Email, addr.Name)
 }
 
-// SenderFromLaravelAddress builds a Sender from a go.laravel.com/mail.Address.
+// SenderFromLaravelAddress builds a normalized Sender from a go.laravel.com/mail.Address.
 func SenderFromLaravelAddress(addr mail.Address) Sender {
-	return Sender{
-		Email: strings.TrimSpace(addr.Email),
-		Name:  strings.TrimSpace(addr.Name),
-	}
+	return NormalizeSender(addr.Email, addr.Name)
 }
 
 // SubscribedOption is a go.laravel.com/mail.TransportOption controlling Plunk

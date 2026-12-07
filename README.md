@@ -219,8 +219,11 @@ go get github.com/kitze/laravel-go-plunk
 
 - Full Plunk Next HTTP API client supporting `/v1/send`, `/v1/track`, and `/v1/contacts`.
 - Drop-in `go.laravel.com/mail` `Transport` and `laravel-go-mail-kit` `Mailer` adapter.
-- Supports self-hosted Plunk base URLs, structured field validation errors, and attachments.
-- Zero-boilerplate Laravel package wiring with `plunk.New()` and `plunk.From(r)`.
+- Tolerates Plunk Next `{"success": true}` responses when `data` is omitted or `null` (v0.2.0).
+- Automatic UUIDv4 `Idempotency-Key` fallback on `/v1/send` while preserving explicit caller-provided keys (v0.2.0).
+- `FromAddress`/`FromName` config defaults (`PLUNK_FROM_ADDRESS`, `PLUNK_FROM`, `EMAIL_FROM`, `MAIL_FROM_ADDRESS`, `PLUNK_FROM_NAME`, `MAIL_FROM_NAME`) and automatic `"Display Name <email>"` normalization so Plunk Next never rejects RFC 5322 sender strings (v0.2.0).
+- Supports self-hosted Plunk base URLs and structured field validation errors.
+- Zero-boilerplate Laravel package wiring with `plunk.New()` and `plunk.From(r.Context())`.
 
 ## Quick Start
 
@@ -237,13 +240,16 @@ import (
 func Options() laravel.Options {
 	return laravel.Options{
 		Packages: []laravel.Package{
-			plunk.New(),
+			plunk.New(func(cfg *plunk.Config) {
+				cfg.FromAddress = "hello@example.com"
+				cfg.FromName = "My App"
+			}),
 		},
 	}
 }
 
 // Retrieve inside any handler:
-// client := plunk.From(r)
+// client := plunk.From(r.Context())
 ```
 
 ## Verification
