@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -80,16 +81,26 @@ func TestConfigValidationAndRedaction(t *testing.T) {
 func TestLaravelTransportAndClientEndpoints(t *testing.T) {
 	t.Parallel()
 
-	var lastPath, lastAuth, lastIdem string
-	var lastPayload map[string]any
+	type capturedRequest struct {
+		path    string
+		auth    string
+		idem    string
+		payload map[string]any
+	}
+	var reqMu sync.Mutex
+	var lastReq capturedRequest
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastPath = r.URL.Path
-		lastAuth = r.Header.Get("Authorization")
-		lastIdem = r.Header.Get("Idempotency-Key")
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		lastPayload = body
+		reqMu.Lock()
+		lastReq = capturedRequest{
+			path:    r.URL.Path,
+			auth:    r.Header.Get("Authorization"),
+			idem:    r.Header.Get("Idempotency-Key"),
+			payload: body,
+		}
+		reqMu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -167,6 +178,12 @@ func TestLaravelTransportAndClientEndpoints(t *testing.T) {
 
 	ctx := app.Context(context.Background())
 
+	getLastReq := func() capturedRequest {
+		reqMu.Lock()
+		defer reqMu.Unlock()
+		return lastReq
+	}
+
 	// 1. Send through Laravel mail.To(...).Send with Plunk SubscribedOption.
 	err = mail.To(mail.Addr("alice@example.com")).Send(ctx, mail.Message{
 		Subject: "Welcome to Flavors",
@@ -178,15 +195,16 @@ func TestLaravelTransportAndClientEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mail.Send via plunk failed: %v", err)
 	}
-	if lastPath != "/v1/send" || lastAuth != "Bearer sk_test_plunk_123" || lastIdem == "" {
-		t.Fatalf("unexpected request metadata: path=%q auth=%q idem=%q", lastPath, lastAuth, lastIdem)
+	got := getLastReq()
+	if got.path != "/v1/send" || got.auth != "Bearer sk_test_plunk_123" || got.idem == "" {
+		t.Fatalf("unexpected request metadata: path=%q auth=%q idem=%q", got.path, got.auth, got.idem)
 	}
-	fromObj, ok := lastPayload["from"].(map[string]any)
+	fromObj, ok := got.payload["from"].(map[string]any)
 	if !ok || fromObj["email"] != "hello@flavors.design" || fromObj["name"] != "Flavors" {
-		t.Fatalf("expected structured from object, got %#v", lastPayload["from"])
+		t.Fatalf("expected structured from object, got %#v", got.payload["from"])
 	}
-	if lastPayload["reply"] != "support@flavors.design" || lastPayload["subscribed"] != false {
-		t.Fatalf("unexpected payload fields: %#v", lastPayload)
+	if got.payload["reply"] != "support@flavors.design" || got.payload["subscribed"] != false {
+		t.Fatalf("unexpected payload fields: %#v", got.payload)
 	}
 
 	// 2. Plain text only wraps safely in HTML-escaped <pre>.
@@ -197,7 +215,8 @@ func TestLaravelTransportAndClientEndpoints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plain-text mail.Send failed: %v", err)
 	}
-	if bodyStr, _ := lastPayload["body"].(string); !strings.Contains(bodyStr, "&lt;script&gt;") {
+	got = getLastReq()
+	if bodyStr, _ := got.payload["body"].(string); !strings.Contains(bodyStr, "&lt;script&gt;") {
 		t.Fatalf("expected escaped HTML pre body, got %q", bodyStr)
 	}
 
@@ -273,7 +292,13 @@ func TestLaravelTransportAndClientEndpoints(t *testing.T) {
 func TestHardeningFlexibleErrorsValidationRedirectsTimeoutAndErrorWrap(t *testing.T) {
 	t.Parallel()
 
+	var respMu sync.Mutex
 	var respBody string
+	setRespBody := func(body string) {
+		respMu.Lock()
+		respBody = body
+		respMu.Unlock()
+	}
 	var redirectHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/redirected" {
@@ -293,9 +318,12 @@ func TestHardeningFlexibleErrorsValidationRedirectsTimeoutAndErrorWrap(t *testin
 			}
 			return
 		}
+		respMu.Lock()
+		body := respBody
+		respMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(respBody))
+		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -330,7 +358,7 @@ func TestHardeningFlexibleErrorsValidationRedirectsTimeoutAndErrorWrap(t *testin
 		`{"success":true,"data":{"contact":123}}`,
 		`<html>OK</html>`,
 	} {
-		respBody = body
+		setRespBody(body)
 		if _, err := client.TrackEvent(context.Background(), plunk.TrackEventRequest{Event: "ev", Email: "a@example.com"}); !errors.Is(err, plunk.ErrAPI) {
 			t.Fatalf("TrackEvent(%s) err=%v, want ErrAPI", body, err)
 		}
@@ -339,7 +367,7 @@ func TestHardeningFlexibleErrorsValidationRedirectsTimeoutAndErrorWrap(t *testin
 		`{"success":false}`,
 		`<html>OK</html>`,
 	} {
-		respBody = body
+		setRespBody(body)
 		if err := client.Unsubscribe(context.Background(), "a@example.com"); !errors.Is(err, plunk.ErrAPI) {
 			t.Fatalf("Unsubscribe(%s) err=%v, want ErrAPI", body, err)
 		}

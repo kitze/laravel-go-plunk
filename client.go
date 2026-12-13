@@ -159,11 +159,16 @@ func (c *Client) SendEmail(ctx context.Context, req SendRequest) (SendResult, er
 	if len(req.To) == 0 {
 		return SendResult{}, fmt.Errorf("%w: at least one non-empty recipient email is required", ErrInvalidRequest)
 	}
-	for _, addr := range req.To {
-		if strings.TrimSpace(addr) == "" {
+	to := make([]string, len(req.To))
+	for i, addr := range req.To {
+		trimmed := strings.TrimSpace(addr)
+		if trimmed == "" {
 			return SendResult{}, fmt.Errorf("%w: recipient email must not be empty", ErrInvalidRequest)
 		}
+		to[i] = trimmed
 	}
+	req.To = to
+	req.Reply = strings.TrimSpace(req.Reply)
 	if strings.TrimSpace(req.Body) == "" {
 		return SendResult{}, fmt.Errorf("%w: email body must not be empty", ErrInvalidRequest)
 	}
@@ -189,26 +194,29 @@ func (c *Client) SendEmail(ctx context.Context, req SendRequest) (SendResult, er
 
 // TrackEvent tracks a Plunk contact event via POST /v1/track.
 func (c *Client) TrackEvent(ctx context.Context, req TrackEventRequest) (TrackEventResult, error) {
-	if strings.TrimSpace(req.Event) == "" || strings.TrimSpace(req.Email) == "" {
+	req.Event = strings.TrimSpace(req.Event)
+	req.Email = strings.TrimSpace(req.Email)
+	if req.Event == "" || req.Email == "" {
 		return TrackEventResult{}, fmt.Errorf("%w: both event name and email are required", ErrInvalidRequest)
 	}
 	status, body, err := c.postJSON(ctx, "/v1/track", req, "")
 	if err != nil {
 		return TrackEventResult{}, err
 	}
-	return parseFlexibleResponse[TrackEventResult](status, body)
+	return parseFlexibleResponse[TrackEventResult](status, body, isFlatTrackEventResponse)
 }
 
 // UpsertContact creates or updates a contact via POST /v1/contacts.
 func (c *Client) UpsertContact(ctx context.Context, req ContactRequest) (Contact, error) {
-	if strings.TrimSpace(req.Email) == "" {
+	req.Email = strings.TrimSpace(req.Email)
+	if req.Email == "" {
 		return Contact{}, fmt.Errorf("%w: contact email must not be empty", ErrInvalidRequest)
 	}
 	status, body, err := c.postJSON(ctx, "/v1/contacts", req, "")
 	if err != nil {
 		return Contact{}, err
 	}
-	return parseFlexibleResponse[Contact](status, body)
+	return parseFlexibleResponse[Contact](status, body, isFlatContactResponse)
 }
 
 // Subscribe subscribes an email address via POST /v1/contacts/subscribe.
@@ -294,10 +302,26 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, idempot
 	const maxResponseBody = 4 << 20
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: read response: %w", ErrHTTP, err)
+		readErr := fmt.Errorf("%w: read response: %w", ErrHTTP, err)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return resp.StatusCode, nil, errors.Join(&APIError{
+				HTTPStatus: resp.StatusCode,
+				Code:       "RESPONSE_READ_FAILED",
+				Message:    fmt.Sprintf("Plunk returned HTTP %d but reading response body failed: %v", resp.StatusCode, err),
+			}, readErr)
+		}
+		return resp.StatusCode, nil, readErr
 	}
 	if len(respBody) > maxResponseBody {
-		return 0, nil, fmt.Errorf("%w: response body exceeds %d bytes", ErrHTTP, maxResponseBody)
+		limitErr := fmt.Errorf("%w: response body exceeds %d bytes", ErrHTTP, maxResponseBody)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return resp.StatusCode, nil, errors.Join(&APIError{
+				HTTPStatus: resp.StatusCode,
+				Code:       "RESPONSE_READ_FAILED",
+				Message:    fmt.Sprintf("Plunk returned HTTP %d with response body exceeding %d bytes", resp.StatusCode, maxResponseBody),
+			}, limitErr)
+		}
+		return resp.StatusCode, nil, limitErr
 	}
 	return resp.StatusCode, respBody, nil
 }
@@ -318,9 +342,9 @@ type envelope[T any] struct {
 }
 
 func toAPIError(httpStatus int, eb *errorBody) *APIError {
-	st := eb.StatusCode
-	if st == 0 {
-		st = httpStatus
+	st := httpStatus
+	if httpStatus >= 200 && httpStatus < 300 && eb.StatusCode >= 400 && eb.StatusCode <= 599 {
+		st = eb.StatusCode
 	}
 	code := eb.Code
 	if code == "" {
@@ -346,14 +370,14 @@ func parseEnvelopedResponse[T any](status int, body []byte) (T, error) {
 			Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised body: %s", status, truncateBody(body)),
 		}
 	}
+	if env.Error != nil {
+		return zero, toAPIError(status, env.Error)
+	}
 	if env.Success && status >= 200 && status < 300 {
 		if env.Data == nil {
 			return zero, nil
 		}
 		return *env.Data, nil
-	}
-	if env.Error != nil {
-		return zero, toAPIError(status, env.Error)
 	}
 	return zero, &APIError{
 		HTTPStatus: status,
@@ -368,58 +392,130 @@ type rawEnvelope struct {
 	Error   *errorBody      `json:"error"`
 }
 
-func parseFlexibleResponse[T any](status int, body []byte) (T, error) {
-	var zero T
-	var env rawEnvelope
-	if err := json.Unmarshal(body, &env); err == nil {
-		if env.Error != nil {
-			return zero, toAPIError(status, env.Error)
+func isJSONNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func hasNonNullField(obj map[string]json.RawMessage, keys ...string) bool {
+	for _, k := range keys {
+		if raw, ok := obj[k]; ok && !isJSONNull(raw) {
+			return true
 		}
-		if env.Success != nil && !*env.Success {
+	}
+	return false
+}
+
+func isFlatContactResponse(obj map[string]json.RawMessage) bool {
+	return hasNonNullField(obj, "id", "email")
+}
+
+func isFlatTrackEventResponse(obj map[string]json.RawMessage) bool {
+	return hasNonNullField(obj, "contact", "event")
+}
+
+func parseFlexibleResponse[T any](status int, body []byte, isFlat func(map[string]json.RawMessage) bool) (T, error) {
+	var zero T
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return zero, &APIError{
+			HTTPStatus: status,
+			Code:       "UNEXPECTED_RESPONSE",
+			Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised body: %s", status, truncateBody(body)),
+		}
+	}
+
+	if rawErr, ok := obj["error"]; ok && !isJSONNull(rawErr) {
+		trimmedErr := bytes.TrimSpace(rawErr)
+		if len(trimmedErr) > 0 && trimmedErr[0] == '{' {
+			var eb errorBody
+			if err := json.Unmarshal(trimmedErr, &eb); err == nil {
+				return zero, toAPIError(status, &eb)
+			}
+		}
+		return zero, &APIError{
+			HTTPStatus: status,
+			Code:       "API_FAILURE",
+			Message:    truncateBody(body),
+		}
+	}
+
+	hasSuccess := false
+	successVal := false
+	if rawSuccess, ok := obj["success"]; ok {
+		if isJSONNull(rawSuccess) || json.Unmarshal(rawSuccess, &successVal) != nil {
+			return zero, &APIError{
+				HTTPStatus: status,
+				Code:       "UNEXPECTED_RESPONSE",
+				Message:    fmt.Sprintf("Plunk returned HTTP %d with an invalid success field: %s", status, truncateBody(body)),
+			}
+		}
+		hasSuccess = true
+		if !successVal {
 			return zero, &APIError{
 				HTTPStatus: status,
 				Code:       "API_FAILURE",
 				Message:    truncateBody(body),
 			}
 		}
-		trimmedData := bytes.TrimSpace(env.Data)
-		if len(trimmedData) > 0 && !bytes.Equal(trimmedData, []byte("null")) {
-			if status < 200 || status >= 300 {
-				return zero, &APIError{
-					HTTPStatus: status,
-					Code:       "API_FAILURE",
-					Message:    truncateBody(body),
-				}
+	}
+
+	if status < 200 || status >= 300 {
+		return zero, &APIError{
+			HTTPStatus: status,
+			Code:       "API_FAILURE",
+			Message:    truncateBody(body),
+		}
+	}
+
+	// Check recognized flat responses before treating "data" as an envelope,
+	// because Contact itself carries a "data" metadata field.
+	if isFlat != nil && isFlat(obj) {
+		var flat T
+		if err := json.Unmarshal(body, &flat); err != nil {
+			return zero, &APIError{
+				HTTPStatus: status,
+				Code:       "UNEXPECTED_RESPONSE",
+				Message:    fmt.Sprintf("Plunk returned HTTP %d with an invalid flat response payload: %s", status, truncateBody(body)),
 			}
-			var decoded T
-			if err := json.Unmarshal(trimmedData, &decoded); err != nil {
+		}
+		return flat, nil
+	}
+
+	if rawData, ok := obj["data"]; ok && !isJSONNull(rawData) {
+		if !hasSuccess && isFlat != nil {
+			var inner map[string]json.RawMessage
+			if err := json.Unmarshal(rawData, &inner); err != nil || inner == nil || !isFlat(inner) {
 				return zero, &APIError{
 					HTTPStatus: status,
 					Code:       "UNEXPECTED_RESPONSE",
 					Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised data payload: %s", status, truncateBody(body)),
 				}
 			}
-			return decoded, nil
 		}
-		if env.Success != nil && *env.Success {
-			if status < 200 || status >= 300 {
-				return zero, &APIError{
-					HTTPStatus: status,
-					Code:       "API_FAILURE",
-					Message:    truncateBody(body),
-				}
+		var decoded T
+		if err := json.Unmarshal(rawData, &decoded); err != nil {
+			return zero, &APIError{
+				HTTPStatus: status,
+				Code:       "UNEXPECTED_RESPONSE",
+				Message:    fmt.Sprintf("Plunk returned HTTP %d with an unrecognised data payload: %s", status, truncateBody(body)),
 			}
-			var flat T
-			_ = json.Unmarshal(body, &flat)
-			return flat, nil
 		}
+		return decoded, nil
 	}
-	if status >= 200 && status < 300 {
+
+	if hasSuccess && successVal {
 		var flat T
-		if err := json.Unmarshal(body, &flat); err == nil {
-			return flat, nil
+		if err := json.Unmarshal(body, &flat); err != nil {
+			return zero, &APIError{
+				HTTPStatus: status,
+				Code:       "UNEXPECTED_RESPONSE",
+				Message:    fmt.Sprintf("Plunk returned HTTP %d with an invalid flat response payload: %s", status, truncateBody(body)),
+			}
 		}
+		return flat, nil
 	}
+
 	return zero, &APIError{
 		HTTPStatus: status,
 		Code:       "UNEXPECTED_RESPONSE",
